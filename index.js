@@ -308,7 +308,22 @@ app.post("/send-otp", verifyApiKey, async (req, res) => {
   }
 
   if (!isConnected || !sock) {
-    return res.status(503).json({ error: "WhatsApp not connected", last_disconnect: lastDisconnectInfo });
+    return res.status(503).json({
+      error: "WhatsApp not connected",
+      last_disconnect: lastDisconnectInfo,
+    });
+  }
+
+  let targetJid = `${phone}@s.whatsapp.net`;
+  try {
+    const results = await sock.onWhatsApp(phone);
+    const exists = Array.isArray(results) ? results[0] : null;
+    if (!exists || !exists.exists) {
+      return res.status(400).json({ error: "Number is not registered on WhatsApp" });
+    }
+    targetJid = exists.jid || targetJid;
+  } catch (lookupErr) {
+    console.warn("onWhatsApp lookup failed, falling back to default JID:", lookupErr?.message);
   }
 
   const messageText = [
@@ -316,20 +331,25 @@ app.post("/send-otp", verifyApiKey, async (req, res) => {
     "",
     "Your one-time verification code is:",
     "",
-    `\`${otp}\``,
+    `*${otp}*`,
     "",
     "*Security Notice:* Never share this code with anyone. Our team will never ask you for your OTP.",
     "",
     "If you did not request this code, please ignore this message.",
   ].join("\n");
 
-  const jid = `${phone}@s.whatsapp.net`;
   try {
-    await sock.sendMessage(jid, { text: messageText });
+    await sock.sendMessage(targetJid, { text: messageText });
     lastSentMap.set(phone, now);
-    res.json({ status: "sent", to: phone });
+    res.json({ status: "sent", to: phone, jid: targetJid });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    const statusCode = err?.output?.statusCode ?? err?.data?.statusCode ?? null;
+    console.error("sendMessage failed:", statusCode, err?.message, err?.data || "");
+    res.status(500).json({
+      error: err?.message || "send-failed",
+      statusCode,
+      jid: targetJid,
+    });
   }
 });
 
