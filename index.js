@@ -13,6 +13,15 @@ const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+// CORS middleware so browser/local HTML testers can call the API
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type,x-api-key");
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
+
 const PORT = Number(process.env.PORT || 8000);
 const API_KEY = process.env.API_KEY || "change-this-secret-key";
 const RATE_LIMIT_SECONDS = Number(process.env.RATE_LIMIT_SECONDS || 20);
@@ -252,7 +261,16 @@ app.post("/reset-auth", verifyApiKey, async (req, res) => {
 });
 
 app.post("/pair", verifyApiKey, async (req, res) => {
-  if (!sock) return res.status(503).json({ error: "Socket not ready yet" });
+  if (!sock) {
+    await startWhatsApp();
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  if (!sock) {
+    return res.status(503).json({
+      error: "Socket not ready yet",
+      last_disconnect: lastDisconnectInfo,
+    });
+  }
   if (isConnected) return res.json({ status: "already_connected" });
 
   const phone = cleanNumber(req.body.number);
@@ -293,11 +311,21 @@ app.post("/send-otp", verifyApiKey, async (req, res) => {
     return res.status(503).json({ error: "WhatsApp not connected", last_disconnect: lastDisconnectInfo });
   }
 
+  const messageText = [
+    "*Verification Code*",
+    "",
+    "Your one-time verification code is:",
+    "",
+    `\`${otp}\``,
+    "",
+    "*Security Notice:* Never share this code with anyone. Our team will never ask you for your OTP.",
+    "",
+    "If you did not request this code, please ignore this message.",
+  ].join("\n");
+
   const jid = `${phone}@s.whatsapp.net`;
   try {
-    await sock.sendMessage(jid, {
-      text: `Your OTP code is: *${otp}*\nDo not share this code with anyone.`,
-    });
+    await sock.sendMessage(jid, { text: messageText });
     lastSentMap.set(phone, now);
     res.json({ status: "sent", to: phone });
   } catch (err) {
