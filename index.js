@@ -1,3 +1,5 @@
+const fs = require("fs");
+const path = require("path");
 const express = require("express");
 const pino = require("pino");
 const {
@@ -11,18 +13,47 @@ const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Environment Variables
 const PORT = Number(process.env.PORT || 8000);
 const API_KEY = process.env.API_KEY || "change-this-secret-key";
 const RATE_LIMIT_SECONDS = Number(process.env.RATE_LIMIT_SECONDS || 20);
 const DRY_RUN = String(process.env.DRY_RUN || "false").toLowerCase() === "true";
+const AUTH_DIR = path.resolve("./auth_info");
 
 let sock = null;
 let isConnected = false;
+let isStarting = false;
+let reconnectTimer = null;
+let lastDisconnectInfo = null;
 const lastSentMap = new Map();
 
 function cleanNumber(num) {
   return String(num || "").replace(/\D/g, "");
+}
+
+function clearAuthDir() {
+  try {
+    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    console.log("Cleared auth session directory:", AUTH_DIR);
+  } catch (err) {
+    console.error("Failed to clear auth directory:", err.message);
+  }
+}
+
+function getReasonLabel(code) {
+  const entry = Object.entries(DisconnectReason).find(([, v]) => v === code);
+  return entry ? entry[0] : "unknown";
+}
+
+function scheduleReconnect(delayMs, reasonLabel) {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  console.log(`Scheduling WhatsApp reconnect in ${delayMs}ms (reason: ${reasonLabel})`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsApp().catch((err) => console.error("Reconnect failed:", err.message));
+  }, delayMs);
 }
 
 function verifyApiKey(req, res, next) {
@@ -34,43 +65,97 @@ function verifyApiKey(req, res, next) {
 }
 
 async function startWhatsApp() {
-  const { state, saveCreds } = await useMultiFileAuthState("./auth_info");
-  const { version } = await fetchLatestBaileysVersion();
+  if (isStarting) return;
+  isStarting = true;
 
-  sock = makeWASocket({
-    version,
-    auth: state,
-    logger: pino({ level: "silent" }),
-    printQRInTerminal: false,
-    browser: ["Ubuntu", "Chrome", "20.0.04"],
-  });
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const { version } = await fetchLatestBaileysVersion();
 
-  sock.ev.on("creds.update", saveCreds);
+    const nextSock = makeWASocket({
+      version,
+      auth: state,
+      logger: pino({ level: "silent" }),
+      printQRInTerminal: false,
+      browser: ["Ubuntu", "Chrome", "20.0.04"],
+    });
 
-  sock.ev.on("connection.update", (update) => {
-    const { connection, lastDisconnect } = update;
-    if (connection === "open") {
-      isConnected = true;
-      console.log("WhatsApp Connected!");
-    } else if (connection === "close") {
-      isConnected = false;
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      console.log("Connection closed. Reconnect:", shouldReconnect);
-      if (shouldReconnect) {
-        setTimeout(startWhatsApp, 3000);
+    sock = nextSock;
+    nextSock.ev.on("creds.update", saveCreds);
+
+    nextSock.ev.on("connection.update", (update) => {
+      const { connection, lastDisconnect, isNewLogin } = update;
+
+      if (isNewLogin) {
+        console.log("WhatsApp new login detected; credentials updating.");
       }
-    }
-  });
+
+      if (connection === "open") {
+        isConnected = true;
+        lastDisconnectInfo = null;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        console.log("WhatsApp Connected!");
+        return;
+      }
+
+      if (connection === "close") {
+        isConnected = false;
+        const boomErr = lastDisconnect?.error;
+        const statusCode = boomErr?.output?.statusCode ?? boomErr?.data?.statusCode ?? null;
+        const reasonLabel = getReasonLabel(statusCode);
+        const message = boomErr?.message || "unknown";
+
+        lastDisconnectInfo = {
+          statusCode,
+          reason: reasonLabel,
+          message,
+          at: new Date().toISOString(),
+        };
+
+        console.error(
+          `Connection closed | statusCode=${statusCode} | reason=${reasonLabel} | message=${message}`
+        );
+
+        // 401 (loggedOut): credentials are invalid/revoked -> wipe auth_info, do not loop
+        if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
+          console.warn("Session logged out (401). Clearing auth_info; pair again via /pair.");
+          clearAuthDir();
+          sock = null;
+          return;
+        }
+
+        // 440 (connectionReplaced): another client took over -> stop auto-looping
+        if (statusCode === DisconnectReason.connectionReplaced || statusCode === 440) {
+          console.warn("Session replaced by another client (440). Stopping auto-reconnect.");
+          return;
+        }
+
+        // 515 (restartRequired): expected after pairing/handshake -> reconnect immediately
+        if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+          scheduleReconnect(250, "restartRequired_515");
+          return;
+        }
+
+        // Transient errors (408, 428, 500, 503, unknown): short backoff
+        scheduleReconnect(3000, reasonLabel);
+      }
+    });
+  } finally {
+    isStarting = false;
+  }
 }
 
-// Fake / Lightweight Health Check for Koyeb
+// Health check for Koyeb
 app.get("/health", (req, res) => {
   res.status(200).json({
     status: "ok",
     service: "whatsapp-otp-service",
     whatsapp_connected: isConnected,
     dry_run: DRY_RUN,
+    last_disconnect: lastDisconnectInfo,
   });
 });
 
@@ -95,8 +180,8 @@ app.get("/", (req, res) => {
       <p>Status: <strong style="color:${isConnected ? "#22c55e" : "#f59e0b"}">${isConnected ? "Connected" : "Not Connected"}</strong></p>
       <form id="pairForm">
         <label>WhatsApp Number (e.g. 94771234567)</label>
-        <input id="phone" placeholder="94771234567" required />
-        <label>API Key (ඔයා Koyeb වලට දුන්න password එක)</label>
+        <input id="number" placeholder="94771234567" required />
+        <label>API Key</label>
         <input id="apiKey" type="password" placeholder="Enter API_KEY" required />
         <button type="submit">Generate Pair Code</button>
       </form>
@@ -113,7 +198,7 @@ app.get("/", (req, res) => {
                 "Content-Type": "application/json",
                 "x-api-key": document.getElementById("apiKey").value
               },
-              body: JSON.stringify({ number: document.getElementById("phone").value })
+              body: JSON.stringify({ number: document.getElementById("number").value })
             });
             const data = await r.json();
             if (r.ok && data.code) {
@@ -131,9 +216,28 @@ app.get("/", (req, res) => {
   `);
 });
 
-// Status Endpoint
 app.get("/status", (req, res) => {
-  res.json({ connected: isConnected, dry_run: DRY_RUN });
+  res.json({
+    connected: isConnected,
+    dry_run: DRY_RUN,
+    last_disconnect: lastDisconnectInfo,
+  });
+});
+
+// Clear stale auth and restart socket cleanly
+app.post("/reset-auth", verifyApiKey, async (req, res) => {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  isConnected = false;
+  try {
+    sock?.end?.(new Error("Manual auth reset"));
+  } catch (_) {}
+  sock = null;
+  clearAuthDir();
+  await startWhatsApp();
+  res.json({ status: "auth_reset_and_restarted" });
 });
 
 // Generate 8-digit Pair Code
@@ -150,7 +254,7 @@ app.post("/pair", verifyApiKey, async (req, res) => {
     const code = await sock.requestPairingCode(phone);
     res.json({ number: phone, code });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: err.message, last_disconnect: lastDisconnectInfo });
   }
 });
 
@@ -163,7 +267,6 @@ app.post("/send-otp", verifyApiKey, async (req, res) => {
     return res.status(400).json({ error: "number and otp are required" });
   }
 
-  // Rate limit
   const now = Date.now();
   const last = lastSentMap.get(phone) || 0;
   if (now - last < RATE_LIMIT_SECONDS * 1000) {
@@ -178,7 +281,7 @@ app.post("/send-otp", verifyApiKey, async (req, res) => {
   }
 
   if (!isConnected || !sock) {
-    return res.status(503).json({ error: "WhatsApp not connected" });
+    return res.status(503).json({ error: "WhatsApp not connected", last_disconnect: lastDisconnectInfo });
   }
 
   const jid = `${phone}@s.whatsapp.net`;
