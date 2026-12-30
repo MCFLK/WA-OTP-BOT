@@ -69,6 +69,14 @@ async function startWhatsApp() {
   isStarting = true;
 
   try {
+    if (sock) {
+      try {
+        sock.ev.removeAllListeners();
+        sock.end?.(new Error("Replacing socket"));
+      } catch (_) {}
+      sock = null;
+    }
+
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const { version } = await fetchLatestBaileysVersion();
 
@@ -78,16 +86,23 @@ async function startWhatsApp() {
       logger: pino({ level: "silent" }),
       printQRInTerminal: false,
       browser: ["Ubuntu", "Chrome", "20.0.04"],
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs: 15000,
     });
 
     sock = nextSock;
     nextSock.ev.on("creds.update", saveCreds);
 
     nextSock.ev.on("connection.update", (update) => {
+      if (sock !== nextSock) return;
+
       const { connection, lastDisconnect, isNewLogin } = update;
 
       if (isNewLogin) {
-        console.log("WhatsApp new login detected; credentials updating.");
+        console.log("WhatsApp new login detected; saving credentials.");
       }
 
       if (connection === "open") {
@@ -119,7 +134,6 @@ async function startWhatsApp() {
           `Connection closed | statusCode=${statusCode} | reason=${reasonLabel} | message=${message}`
         );
 
-        // 401 (loggedOut): credentials are invalid/revoked -> wipe auth_info, do not loop
         if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
           console.warn("Session logged out (401). Clearing auth_info; pair again via /pair.");
           clearAuthDir();
@@ -127,20 +141,17 @@ async function startWhatsApp() {
           return;
         }
 
-        // 440 (connectionReplaced): another client took over -> stop auto-looping
         if (statusCode === DisconnectReason.connectionReplaced || statusCode === 440) {
           console.warn("Session replaced by another client (440). Stopping auto-reconnect.");
           return;
         }
 
-        // 515 (restartRequired): expected after pairing/handshake -> reconnect immediately
         if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
-          scheduleReconnect(250, "restartRequired_515");
+          scheduleReconnect(500, "restartRequired_515");
           return;
         }
 
-        // Transient errors (408, 428, 500, 503, unknown): short backoff
-        scheduleReconnect(3000, reasonLabel);
+        scheduleReconnect(4000, reasonLabel);
       }
     });
   } finally {
@@ -148,7 +159,6 @@ async function startWhatsApp() {
   }
 }
 
-// Health check for Koyeb
 app.get("/health", (req, res) => {
   res.status(200).json({
     status: "ok",
@@ -159,7 +169,6 @@ app.get("/health", (req, res) => {
   });
 });
 
-// Simple Web UI to Generate Pair Code
 app.get("/", (req, res) => {
   res.send(`
     <!DOCTYPE html>
@@ -202,7 +211,7 @@ app.get("/", (req, res) => {
             });
             const data = await r.json();
             if (r.ok && data.code) {
-              resEl.innerHTML = "Pair Code: <h2>" + data.code + "</h2>Open WhatsApp → Linked Devices → Link with phone number";
+              resEl.innerHTML = "Pair Code: <h2>" + data.code + "</h2>Open WhatsApp -> Linked Devices -> Link with phone number";
             } else {
               resEl.textContent = JSON.stringify(data, null, 2);
             }
@@ -224,23 +233,24 @@ app.get("/status", (req, res) => {
   });
 });
 
-// Clear stale auth and restart socket cleanly
 app.post("/reset-auth", verifyApiKey, async (req, res) => {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
   isConnected = false;
-  try {
-    sock?.end?.(new Error("Manual auth reset"));
-  } catch (_) {}
-  sock = null;
+  if (sock) {
+    try {
+      sock.ev.removeAllListeners();
+      sock.end?.(new Error("Manual auth reset"));
+    } catch (_) {}
+    sock = null;
+  }
   clearAuthDir();
   await startWhatsApp();
   res.json({ status: "auth_reset_and_restarted" });
 });
 
-// Generate 8-digit Pair Code
 app.post("/pair", verifyApiKey, async (req, res) => {
   if (!sock) return res.status(503).json({ error: "Socket not ready yet" });
   if (isConnected) return res.json({ status: "already_connected" });
@@ -258,7 +268,6 @@ app.post("/pair", verifyApiKey, async (req, res) => {
   }
 });
 
-// Send OTP Endpoint
 app.post("/send-otp", verifyApiKey, async (req, res) => {
   const phone = cleanNumber(req.body.number);
   const otp = String(req.body.otp || "").trim();
